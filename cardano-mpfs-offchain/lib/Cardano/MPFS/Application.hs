@@ -163,9 +163,6 @@ import Cardano.UTxOCSMT.Bootstrap.Genesis
     , readByronGenesisUtxoPairs
     , readShelleyGenesis
     )
-import Cardano.UTxOCSMT.Ouroboros.ConnectionN2C
-    ( runLocalNodeApplication
-    )
 import Cardano.UTxOCSMT.Ouroboros.Types
     ( Point
     )
@@ -235,6 +232,7 @@ import Cardano.Node.Client.N2C.Connection
     ( newLSQChannel
     , newLTxSChannel
     , runNodeClient
+    , runNodeClientFull
     )
 
 -- | Application configuration.
@@ -544,10 +542,16 @@ withApplication cfg action = do
                     -- Commit notification TVar for awaitUtxo
                     commitNotify' <-
                         newTVarIO (0 :: Int)
-                    -- Connection 1: ChainSync
-                    -- (optional, controlled by
-                    -- followerEnabled)
-                    mChainThread <-
+                    -- N2C connection: ChainSync (optional,
+                    -- controlled by followerEnabled) +
+                    -- LSQ + LTxS over NodeToClientV_23.
+                    lsqCh <-
+                        newLSQChannel
+                            (channelCapacity cfg)
+                    ltxsCh <-
+                        newLTxSChannel
+                            (channelCapacity cfg)
+                    nodeThread <-
                         if followerEnabled cfg
                             then do
                                 let csmtArmageddon =
@@ -613,34 +617,28 @@ withApplication cfg action = do
                                 t <-
                                     async $ do
                                         er <-
-                                            runLocalNodeApplication
-                                                (epochSlots cfg)
+                                            runNodeClientFull
                                                 networkMagic
+                                                (epochSlots cfg)
                                                 (socketPath cfg)
                                                 chainSyncApp
+                                                lsqCh
+                                                ltxsCh
                                         case er of
                                             Left e ->
                                                 throwIO e
                                             Right () ->
                                                 pure ()
                                 link t
-                                pure (Just t)
-                            else pure Nothing
-
-                    -- Connection 2: LSQ + LTxS
-                    lsqCh <-
-                        newLSQChannel
-                            (channelCapacity cfg)
-                    ltxsCh <-
-                        newLTxSChannel
-                            (channelCapacity cfg)
-                    nodeThread <-
-                        async
-                            $ runNodeClient
-                                networkMagic
-                                (socketPath cfg)
-                                lsqCh
-                                ltxsCh
+                                pure t
+                            else async $ do
+                                _ <-
+                                    runNodeClient
+                                        networkMagic
+                                        (socketPath cfg)
+                                        lsqCh
+                                        ltxsCh
+                                pure ()
                     let prov =
                             mkNodeClientProvider
                                 lsqCh
@@ -715,9 +713,7 @@ withApplication cfg action = do
                                     readIORef metricsRef
                                 }
                     action ctx
-                        `finally` do
-                            mapM_ cancel mChainThread
-                            cancel nodeThread
+                        `finally` cancel nodeThread
                 _ ->
                     throwIO
                         $ MissingColumnFamilies
